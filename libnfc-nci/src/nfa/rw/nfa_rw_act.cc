@@ -36,6 +36,18 @@ using android::base::StringPrintf;
 
 #define NFA_RW_OPTION_INVALID 0xFF
 
+/* Empty I-block presence check on NCI 1.x (no ISO-DEP NAK support).
+ * Some controllers (e.g. NXP PN553) reset themselves when the host sends a
+ * new empty I-block while the previous one is still waiting on RF, i.e. when
+ * the presence check timeout is shorter than the frame waiting time of a
+ * removed tag. So wait at least FWT for the answer, and after one failed
+ * empty I-block check use sleep/wakeup for the next one (the tag is most
+ * likely gone, so losing its session no longer matters). */
+#define NFA_RW_I_BLOCK_PRES_CHK_MAX_TOUT 1500 /* ms, below JNI wait of 2 s */
+static bool nfa_rw_i_block_pres_chk_pending = false;
+static bool nfa_rw_i_block_pres_chk_failed = false;
+static uint8_t nfa_rw_iso_dep_fwi = 0;
+
 /* Tag sleep req cmd*/
 uint8_t NFA_RW_TAG_SLP_REQ[] = {0x50, 0x00};
 
@@ -491,6 +503,15 @@ void nfa_rw_handle_presence_check_rsp(tNFC_STATUS status) {
   /* Stop the presence check timer - timer may have been started when presence
    * check started */
   nfa_rw_stop_presence_check_timer();
+  if (nfa_rw_i_block_pres_chk_pending) {
+    nfa_rw_i_block_pres_chk_pending = false;
+    nfa_rw_i_block_pres_chk_failed =
+        (status != NFA_STATUS_OK) &&
+        (status != NFA_STATUS_RF_UNEXPECTED_DATA) &&
+        (status != NFA_STATUS_RF_PROTOCOL_ERR);
+  } else if (status == NFA_STATUS_OK) {
+    nfa_rw_i_block_pres_chk_failed = false;
+  }
   // The CLF can report more detailed information on the failure cases,
   // some failures can be considered as success presence check.
   if ((status == NFA_STATUS_RF_UNEXPECTED_DATA) ||
@@ -2002,11 +2023,29 @@ void nfa_rw_presence_check(tNFA_RW_MSG* p_data) {
       case NFA_RW_PRES_CHK_ISO_DEP_NAK:
         if (NFC_GetNCIVersion() >= NCI_VERSION_2_0) {
           option = RW_T4T_CHK_ISO_DEP_NAK_PRES_CHK;
+        } else {
+          /* ISO-DEP NAK needs NCI 2.0. Use an empty I-block instead of
+           * sleep/wakeup, which resets the card's session. */
+          option = RW_T4T_CHK_EMPTY_I_BLOCK;
         }
         break;
       default:
         /* empty I block */
         option = RW_T4T_CHK_EMPTY_I_BLOCK;
+    }
+
+    if ((option == RW_T4T_CHK_EMPTY_I_BLOCK) &&
+        (NFC_GetNCIVersion() < NCI_VERSION_2_0)) {
+      if (nfa_rw_i_block_pres_chk_failed) {
+        /* Last empty I-block check failed: do not stack another I-block on
+         * the controller, use sleep/wakeup */
+        LOG(DEBUG) << StringPrintf(
+            "%s: empty I-block check failed before, use sleep/wakeup",
+            __func__);
+        option = NFA_RW_OPTION_INVALID;
+      } else {
+        nfa_rw_i_block_pres_chk_pending = true;
+      }
     }
 
     if (option != NFA_RW_OPTION_INVALID) {
@@ -2064,8 +2103,17 @@ void nfa_rw_presence_check(tNFA_RW_MSG* p_data) {
   if (status != NFC_STATUS_OK)
     nfa_rw_handle_presence_check_rsp(NFC_STATUS_FAILED);
   else if (!unsupported) {
+    uint32_t tout = p_nfa_dm_cfg->presence_check_timeout;
+    if (nfa_rw_i_block_pres_chk_pending && (nfa_rw_iso_dep_fwi <= 14)) {
+      /* FWT = 256 * 16 / fc * 2^FWI, about 302 us * 2^FWI */
+      uint32_t fwt = (302u * (1u << nfa_rw_iso_dep_fwi) + 999u) / 1000u;
+      uint32_t t = fwt + fwt / 4 + 50;
+      if (t > NFA_RW_I_BLOCK_PRES_CHK_MAX_TOUT)
+        t = NFA_RW_I_BLOCK_PRES_CHK_MAX_TOUT;
+      if (t > tout) tout = t;
+    }
     nfa_sys_start_timer(&nfa_rw_cb.tle, NFA_RW_PRESENCE_CHECK_TIMEOUT_EVT,
-                        p_nfa_dm_cfg->presence_check_timeout);
+                        tout);
   }
 }
 
@@ -2729,6 +2777,15 @@ bool nfa_rw_activate_ntf(tNFA_RW_MSG* p_data) {
   nfa_rw_cb.pa_sel_res = p_activate_params->rf_tech_param.param.pa.sel_rsp;
   nfa_rw_cb.activated_tech_mode = p_activate_params->rf_tech_param.mode;
   nfa_rw_cb.flags = NFA_RW_FL_ACTIVATED;
+  nfa_rw_i_block_pres_chk_pending = false;
+  nfa_rw_i_block_pres_chk_failed = false;
+  nfa_rw_iso_dep_fwi = 0;
+  if (p_activate_params->intf_param.type == NCI_INTERFACE_ISO_DEP) {
+    if (nfa_rw_cb.activated_tech_mode == NFC_DISCOVERY_TYPE_POLL_A)
+      nfa_rw_iso_dep_fwi = p_activate_params->intf_param.intf_param.pa_iso.fwi;
+    else if (nfa_rw_cb.activated_tech_mode == NFC_DISCOVERY_TYPE_POLL_B)
+      nfa_rw_iso_dep_fwi = p_activate_params->rf_tech_param.param.pb.fwi;
+  }
   nfa_rw_cb.cur_op = NFA_RW_OP_MAX;
   nfa_rw_cb.halt_event = RW_T2T_MAX_EVT;
   nfa_rw_cb.skip_dyn_locks = false;
