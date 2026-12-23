@@ -6761,11 +6761,15 @@ public class NfcService implements DeviceHostListener, ForegroundUtils.Callback 
 
                     synchronized (NfcService.this) {
                         // Disable delay polling when screen state changed
-                        mPollDelayed = false;
                         mHandler.removeMessages(MSG_DELAY_POLLING);
                         // If NFC is turning off, we shouldn't need any changes here
                         if (mState.get() == NfcAdapter.STATE_TURNING_OFF) {
                             return;
+                        }
+                        // doSetScreenState() does not touch polling before NCI 2.0
+                        if (mPollDelayed && mScreenState >= SCREEN_STATE_ON_LOCKED) {
+                            mPollDelayed = false;
+                            mDeviceHost.startStopPolling(true);
                         }
                     }
 

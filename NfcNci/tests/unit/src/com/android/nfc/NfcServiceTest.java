@@ -3802,6 +3802,19 @@ public final class NfcServiceTest {
     }
 
     @Test
+    public void testScreenOnResumesDelayedPolling() {
+        testPollingDelay();
+        Handler handler = mNfcService.getHandler();
+        handler.handleMessage(handler.obtainMessage(NfcService.MSG_APPLY_SCREEN_STATE,
+                ScreenStateHelper.SCREEN_STATE_OFF_LOCKED));
+        Assert.assertFalse(handler.hasMessages(NfcService.MSG_DELAY_POLLING));
+        verify(mDeviceHost, never()).startStopPolling(true);
+        handler.handleMessage(handler.obtainMessage(NfcService.MSG_APPLY_SCREEN_STATE,
+                ScreenStateHelper.SCREEN_STATE_ON_LOCKED));
+        verify(mDeviceHost).startStopPolling(true);
+    }
+
+    @Test
     public void testOnTagDisconnected() throws RemoteException {
         Handler handler = mNfcService.getHandler();
         Assert.assertNotNull(handler);
